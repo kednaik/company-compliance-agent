@@ -1,6 +1,6 @@
-# MOM Compliance Agent — Cross-Meeting Conflict Detection with S3/SNS & Citations
+# MOM Compliance Agent — Cross-Meeting Conflict Detection with S3/SNS, DynamoDB & Citations
 
-An intelligent agent that stores Minutes of Meetings (MOM) from across a company, persists chat events in S3, receives notifications via SNS, and automatically detects when decisions from one meeting conflict with decisions from other meetings or departments. Extracted memories are enriched with citation metadata linking back to the S3 source.
+An intelligent agent that stores Minutes of Meetings (MOM) from across a company, persists chat events in S3, saves each individual message to DynamoDB, receives notifications via SNS, and automatically detects when decisions from one meeting conflict with decisions from other meetings or departments. Extracted memories are enriched with citation metadata linking back to the S3 source.
 
 ## Architecture
 
@@ -25,6 +25,7 @@ An intelligent agent that stores Minutes of Meetings (MOM) from across a company
 │                                                                  │
 │   MOMEpisodicMemoryHooks                                         │
 │   ├── Retrieves past memories WITH citation info (S3 source)     │
+│   ├── Saves each message to DynamoDB for per-message queries     │
 │   └── Creates events → triggers self-managed pipeline            │
 └──────────────────────┬──────────────────────────────────────────┘
                        │
@@ -37,20 +38,28 @@ An intelligent agent that stores Minutes of Meetings (MOM) from across a company
 │   │                                                          │   │
 │   │  Chat Event                                              │   │
 │   │      │                                                   │   │
-│   │      ▼                                                   │   │
-│   │  ┌───────┐    ┌──────┐    ┌──────┐    ┌──────────────┐  │   │
-│   │  │  S3   │───▶│ SNS  │───▶│ SQS  │───▶│   Lambda     │  │   │
-│   │  │Bucket │    │Topic │    │Queue │    │  (Bedrock +  │  │   │
-│   │  │       │    │      │    │      │    │  Citations)  │  │   │
-│   │  └───────┘    └──────┘    └──────┘    └──────┬───────┘  │   │
-│   │                                              │          │   │
-│   │                                              ▼          │   │
-│   │                                    ┌────────────────┐   │   │
-│   │                                    │  AgentCore     │   │   │
-│   │                                    │  Memory Store  │   │   │
-│   │                                    │ (with citation │   │   │
-│   │                                    │  metadata)     │   │   │
-│   │                                    └────────────────┘   │   │
+│   │      ├──────────────────────────────┐                    │   │
+│   │      ▼                              ▼                    │   │
+│   │  ┌───────┐    ┌──────┐    ┌──────┐  ┌──────────────┐    │   │
+│   │  │  S3   │───▶│ SNS  │───▶│ SQS  │  │  DynamoDB    │    │   │
+│   │  │Bucket │    │Topic │    │Queue │  │  Table       │    │   │
+│   │  │       │    │      │    │  │   │  │ (per-message │    │   │
+│   │  └───────┘    └──────┘    └──┼───┘  │  storage)    │    │   │
+│   │                              │      └──────────────┘    │   │
+│   │                              ▼                           │   │
+│   │                        ┌──────────────┐                  │   │
+│   │                        │   Lambda     │                  │   │
+│   │                        │  (Bedrock +  │                  │   │
+│   │                        │  Citations)  │                  │   │
+│   │                        └──────┬───────┘                  │   │
+│   │                               │                          │   │
+│   │                               ▼                          │   │
+│   │                     ┌────────────────┐                   │   │
+│   │                     │  AgentCore     │                   │   │
+│   │                     │  Memory Store  │                   │   │
+│   │                     │ (with citation │                   │   │
+│   │                     │  metadata)     │                   │   │
+│   │                     └────────────────┘                   │   │
 │   └─────────────────────────────────────────────────────────┘   │
 │                                                                  │
 │   AgentCore Self-Managed Memory                                  │
@@ -65,6 +74,11 @@ An intelligent agent that stores Minutes of Meetings (MOM) from across a company
 │       • extraction_job_id — Lambda processing job               │
 │       • timestamps — start/end of conversation window           │
 │                                                                  │
+│   DynamoDB Per-Message Store                                     │
+│   ├── Partition Key: actor_id (department)                       │
+│   ├── Sort Key: session_id#timestamp#message_index               │
+│   └── Attributes: role, text, memory_id, session_id, timestamp   │
+│                                                                  │
 │   Amazon Bedrock LLMs                                            │
 │   └── Claude Haiku 4.5 (extraction + conflict analysis)          │
 └─────────────────────────────────────────────────────────────────┘
@@ -74,10 +88,11 @@ An intelligent agent that stores Minutes of Meetings (MOM) from across a company
 
 1. **Ingests MOMs** — parses meeting minutes from any department, extracting decisions and action items
 2. **Stores chat events in S3** — raw interaction payloads are persisted in an S3 bucket for durable storage and citation tracking
-3. **Sends notifications via SNS** — when enough events accumulate (message/token/idle triggers), SNS notifies the processing pipeline
-4. **Extracts memories with citations** — Lambda function uses Bedrock to extract decisions/conflicts from S3 payloads, enriching each memory with citation metadata (S3 URI, session, job ID, timestamps)
-5. **Detects Cross-Meeting Conflicts** — when a new MOM is ingested, all decisions are checked against existing decisions from other meetings/departments
-6. **Provides Compliance Summaries** — company-wide view of all decisions, action items, and conflict status with traceable citations
+3. **Saves each message to DynamoDB** — every individual message (user, assistant, tool) is stored as a separate DynamoDB item for granular per-message querying by actor, session, and timestamp
+4. **Sends notifications via SNS** — when enough events accumulate (message/token/idle triggers), SNS notifies the processing pipeline
+5. **Extracts memories with citations** — Lambda function uses Bedrock to extract decisions/conflicts from S3 payloads, enriching each memory with citation metadata (S3 URI, session, job ID, timestamps)
+6. **Detects Cross-Meeting Conflicts** — when a new MOM is ingested, all decisions are checked against existing decisions from other meetings/departments
+7. **Provides Compliance Summaries** — company-wide view of all decisions, action items, and conflict status with traceable citations
 
 ## Citation Format
 
@@ -122,6 +137,7 @@ job: abc-123, timestamp: 1711929600]
   - `bedrock-agentcore` (memory management)
   - `bedrock-runtime` (LLM invocation)
   - `s3` (bucket creation and object storage)
+  - `dynamodb` (table creation and item writes)
   - `sns` (topic creation and publishing)
   - `sqs` (queue creation and subscription)
   - `lambda` (function creation and management)
@@ -147,6 +163,7 @@ The script automatically creates and manages these AWS resources:
 | Resource | Name/Prefix | Purpose |
 |----------|-------------|---------|
 | S3 Bucket | `mom-compliance-payloads-*` | Stores raw MOM chat event payloads (7-day lifecycle) |
+| DynamoDB Table | `mom-compliance-messages-*` | Per-message storage for granular querying (PAY_PER_REQUEST) |
 | SNS Topic | `mom-compliance-notifications` | Receives memory extraction job notifications |
 | SQS Queue | `mom-compliance-queue` | Buffers SNS messages for Lambda processing |
 | Lambda Function | `mom-compliance-processor-*` | Extracts decisions from S3 payloads with citations |
@@ -173,6 +190,7 @@ Then tests the agent's ability to:
 
 - **Self-Managed Strategy** — uses S3/SNS/SQS/Lambda pipeline instead of built-in episodic extraction
 - **S3 Chat Event Storage** — raw meeting interactions persisted for durable citation tracking
+- **DynamoDB Per-Message Storage** — each individual message is stored as a separate item (partition key: `actor_id`, sort key: `session_id#timestamp#index`) for fine-grained querying by department, session, or time range
 - **SNS Notifications** — automatic pipeline triggering based on message/token/idle thresholds
 - **Citation Metadata** — each extracted memory links back to its S3 source with structured metadata
 - **Multi-Namespace Queries** — the agent queries multiple department namespaces for cross-meeting conflicts
@@ -185,7 +203,7 @@ Then tests the agent's ability to:
 | `mom-compliance-agent.py` | Main agent script with S3/SNS pipeline setup and hooks |
 | `mom-compliance-agent.ipynb` | Jupyter notebook version |
 | `lambda_function.py` | Lambda handler for memory extraction with citations |
-| `aws_utils.py` | AWS infrastructure utilities (S3, SNS, SQS, Lambda, IAM) |
+| `aws_utils.py` | AWS infrastructure utilities (S3, DynamoDB, SNS, SQS, Lambda, IAM) |
 | `requirements.txt` | Python dependencies |
 
 ## Clean Up
@@ -196,8 +214,8 @@ The script includes automatic cleanup of all AWS resources:
 aws_utils.cleanup_resources()
 ```
 
-This deletes: Memory resource, Lambda function, SQS queue, SNS topic, IAM roles, and S3 bucket (including all objects).
+This deletes: Memory resource, Lambda function, SQS queue, SNS topic, IAM roles, S3 bucket (including all objects), and DynamoDB table.
 
-**Note**: This permanently deletes all extracted memories and stored payloads. Make sure to export any data you want to keep before cleanup.
+**Note**: This permanently deletes all extracted memories, stored payloads, and DynamoDB message records. Make sure to export any data you want to keep before cleanup.
 
-**Cost Considerations**: This creates multiple AWS resources. The S3 bucket has a 7-day lifecycle policy. Clean up resources after testing to avoid ongoing charges.
+**Cost Considerations**: This creates multiple AWS resources. The S3 bucket has a 7-day lifecycle policy. The DynamoDB table uses PAY_PER_REQUEST billing. Clean up resources after testing to avoid ongoing charges.

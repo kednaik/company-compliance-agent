@@ -108,6 +108,10 @@ memory_name = "CompanyMOMComplianceMemory"
 s3_bucket_name = aws_utils.create_s3_bucket("mom-compliance-payloads")
 logger.info(f"S3 bucket for MOM payloads: {s3_bucket_name}")
 
+# --- Step 2a-2: Create DynamoDB table for per-message storage ---
+dynamodb_table_name = aws_utils.create_dynamodb_table("mom-compliance-messages")
+logger.info(f"DynamoDB table for MOM messages: {dynamodb_table_name}")
+
 # --- Step 2b: Create SNS topic for memory job notifications ---
 sns_topic_arn = aws_utils.create_sns_topic("mom-compliance-notifications")
 logger.info(f"SNS topic: {sns_topic_arn}")
@@ -535,13 +539,15 @@ def get_namespaces(mem_client: MemoryClient, memory_id: str) -> Dict:
 
 
 class MOMEpisodicMemoryHooks(HookProvider):
-    """Memory hooks for MOM compliance with self-managed memory, S3 storage, and citations."""
+    """Memory hooks for MOM compliance with self-managed memory, S3 storage, DynamoDB, and citations."""
 
-    def __init__(self, memory_id: str, client: MemoryClient, s3_bucket: str = None):
+    def __init__(self, memory_id: str, client: MemoryClient, s3_bucket: str = None, dynamodb_table_name: str = None):
         self.memory_id = memory_id
         self.client = client
         self.s3_bucket = s3_bucket
         self.s3_client = boto3.client("s3", region_name=REGION) if s3_bucket else None
+        self.dynamodb_table_name = dynamodb_table_name
+        self.dynamodb_table = boto3.resource("dynamodb", region_name=REGION).Table(dynamodb_table_name) if dynamodb_table_name else None
         self.namespaces = get_namespaces(self.client, self.memory_id)
         logger.info(f"Namespaces configured: {self.namespaces}")
 
@@ -685,7 +691,32 @@ class MOMEpisodicMemoryHooks(HookProvider):
                     except Exception as e:
                         logger.error(f"Failed to store MOM interaction in S3: {e}")
 
-                # 2. Create event via AgentCore (triggers self-managed pipeline: SNS → SQS → Lambda)
+                # 2. Store each message individually in DynamoDB
+                if self.dynamodb_table:
+                    try:
+                        timestamp = datetime.now().isoformat()
+                        with self.dynamodb_table.batch_writer() as batch:
+                            for idx, (text, role) in enumerate(interaction_messages):
+                                sort_key = f"{session_id}#{timestamp}#{idx:04d}"
+                                batch.put_item(
+                                    Item={
+                                        "actor_id": actor_id,
+                                        "sort_key": sort_key,
+                                        "session_id": session_id,
+                                        "timestamp": timestamp,
+                                        "message_index": idx,
+                                        "role": role,
+                                        "text": text[:4000],  # DynamoDB item size guard
+                                        "memory_id": self.memory_id,
+                                    }
+                                )
+                        logger.info(
+                            f"📦 Stored {len(interaction_messages)} messages in DynamoDB table {self.dynamodb_table_name}"
+                        )
+                    except Exception as e:
+                        logger.error(f"Failed to store messages in DynamoDB: {e}")
+
+                # 3. Create event via AgentCore (triggers self-managed pipeline: SNS → SQS → Lambda)
                 self.client.create_event(
                     memory_id=self.memory_id,
                     actor_id=actor_id,
@@ -698,12 +729,12 @@ class MOMEpisodicMemoryHooks(HookProvider):
             logger.error(f"Failed to save MOM interaction: {e}")
 
     def register_hooks(self, registry: HookRegistry) -> None:
-        """Register MOM memory hooks with S3 storage and citation retrieval."""
+        """Register MOM memory hooks with S3 storage, DynamoDB, and citation retrieval."""
         registry.add_callback(
             MessageAddedEvent, self.retrieve_mom_episodes_and_reflections
         )
         registry.add_callback(AfterInvocationEvent, self.save_mom_interaction)
-        logger.info("✅ MOM memory hooks registered (S3 storage + citation retrieval)")
+        logger.info("✅ MOM memory hooks registered (S3 + DynamoDB storage + citation retrieval)")
 
 
 # ## Step 5: Create MOM Compliance Agent
@@ -711,7 +742,7 @@ class MOMEpisodicMemoryHooks(HookProvider):
 # In[9]:
 
 
-episodic_hooks = MOMEpisodicMemoryHooks(memory_id, client, s3_bucket=s3_bucket_name)
+episodic_hooks = MOMEpisodicMemoryHooks(memory_id, client, s3_bucket=s3_bucket_name, dynamodb_table_name=dynamodb_table_name)
 
 mom_agent = Agent(
     hooks=[episodic_hooks],

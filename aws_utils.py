@@ -20,6 +20,8 @@ class AWSUtils:
         self.sqs_client = boto3.client("sqs", region_name=region_name)
         self.lambda_client = boto3.client("lambda", region_name=region_name)
         self.iam_client = boto3.client("iam", region_name=region_name)
+        self.dynamodb_client = boto3.client("dynamodb", region_name=region_name)
+        self.dynamodb_resource = boto3.resource("dynamodb", region_name=region_name)
         self.agentcore_client = boto3.client(
             "bedrock-agentcore", region_name=region_name
         )
@@ -35,6 +37,7 @@ class AWSUtils:
             "lambda_functions": [],
             "iam_roles": [],
             "memories": [],
+            "dynamodb_tables": [],
         }
 
     # ───────────────────── S3 Bucket ─────────────────────
@@ -462,6 +465,42 @@ class AWSUtils:
             print(f"❌ Error creating memory: {e}")
             raise
 
+    # ───────────────────── DynamoDB Table ─────────────────────
+    def create_dynamodb_table(self, table_name_prefix="mom-compliance-messages"):
+        """Create a DynamoDB table for storing individual MOM interaction messages.
+
+        Schema:
+          - Partition Key: actor_id (S) — the department / actor
+          - Sort Key: sort_key (S) — composite: session_id#timestamp#message_index
+        """
+        table_name = f"{table_name_prefix}-{self.account_id}-{int(time.time())}"
+
+        try:
+            self.dynamodb_client.create_table(
+                TableName=table_name,
+                KeySchema=[
+                    {"AttributeName": "actor_id", "KeyType": "HASH"},
+                    {"AttributeName": "sort_key", "KeyType": "RANGE"},
+                ],
+                AttributeDefinitions=[
+                    {"AttributeName": "actor_id", "AttributeType": "S"},
+                    {"AttributeName": "sort_key", "AttributeType": "S"},
+                ],
+                BillingMode="PAY_PER_REQUEST",
+            )
+
+            # Wait until the table is active
+            waiter = self.dynamodb_client.get_waiter("table_exists")
+            waiter.wait(TableName=table_name)
+
+            print(f"✅ Created DynamoDB table: {table_name}")
+            self.created_resources["dynamodb_tables"].append(table_name)
+            return table_name
+
+        except ClientError as e:
+            print(f"❌ Error creating DynamoDB table: {e}")
+            raise
+
     # ───────────────────── Cleanup ─────────────────────
     def cleanup_resources(self, prefix=None, discover_resources=True):
         """Clean up all resources created by this utility"""
@@ -674,6 +713,18 @@ class AWSUtils:
                 deleted_resources += 1
             except Exception as e:
                 print(f"  ❌ Error deleting S3 bucket {bucket_name}: {e}")
+
+        # Delete DynamoDB tables
+        for table_name in resources_to_delete.get("dynamodb_tables", []):
+            try:
+                print(f"  Deleting DynamoDB table: {table_name}")
+                self.dynamodb_client.delete_table(TableName=table_name)
+                print(f"  ✅ Deleted DynamoDB table: {table_name}")
+                if table_name in self.created_resources["dynamodb_tables"]:
+                    self.created_resources["dynamodb_tables"].remove(table_name)
+                deleted_resources += 1
+            except Exception as e:
+                print(f"  ❌ Error deleting DynamoDB table {table_name}: {e}")
 
         print(
             f"🧹 Cleanup complete. Deleted {deleted_resources} out of {total_resources} resources."
