@@ -1,6 +1,6 @@
-# AlignMOM — Cross-Meeting AI Compliance Agent
+# Company Compliance Agent — Cross-Meeting AI Intelligence
 
-AlignMOM is an AI agent that ingests Minutes of Meetings across departments, detecting conflicting decisions in real-time. Powered by AWS (S3, DynamoDB, SNS, Lambda), it utilizes Bedrock for automated extraction and organizational alignment. Each memory is citation-enriched, providing full traceability from current actions back to original S3 logs.
+Company Compliance Agent is an AI system that ingests Minutes of Meetings across departments, detecting conflicting decisions in real-time. Powered by AWS (S3, DynamoDB, SNS, Lambda), it utilizes Bedrock for automated extraction and organizational alignment. Each memory is citation-enriched, providing traceability back to original S3 logs.
 
 ## Architecture
 
