@@ -1,6 +1,6 @@
-# MOM Compliance Agent — Cross-Meeting Conflict Detection with S3/SNS, DynamoDB & Citations
+# AlignMOM — Cross-Meeting AI Compliance Agent
 
-An intelligent agent that stores Minutes of Meetings (MOM) from across a company, persists chat events in S3, saves each individual message to DynamoDB, receives notifications via SNS, and automatically detects when decisions from one meeting conflict with decisions from other meetings or departments. Extracted memories are enriched with citation metadata linking back to the S3 source.
+AlignMOM is an AI agent that ingests Minutes of Meetings across departments, detecting conflicting decisions in real-time. Powered by AWS (S3, DynamoDB, SNS, Lambda), it utilizes Bedrock for automated extraction and organizational alignment. Each memory is citation-enriched, providing full traceability from current actions back to original S3 logs.
 
 ## Architecture
 
